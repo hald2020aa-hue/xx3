@@ -19,7 +19,9 @@ public final class MonitorService extends Service {
     public static final String ACTION_STOP = "com.amali.netraqeeb.STOP_MONITOR";
     private static final String CHANNEL = "netraqeeb_recording";
     private static final int NOTIFICATION_ID = 101;
-    private static final long SAMPLE_MS = 30_000L;
+    private static final long SAMPLE_MS = 5_000L;
+    private static final String PREFERENCES = "local_monitor_prefs";
+    private static final String ENABLED = "user_enabled";
     private volatile boolean active;
     private static volatile boolean live;
     private HandlerThread thread;
@@ -57,8 +59,20 @@ public final class MonitorService extends Service {
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && ACTION_STOP.equals(intent.getAction())) { stopSelf(); return START_NOT_STICKY; }
-        if (!hasUsageAccess()) { stopSelf(); return START_NOT_STICKY; }
+        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            getSharedPreferences(PREFERENCES, MODE_PRIVATE).edit().putBoolean(ENABLED,false).apply();
+            stopForeground(STOP_FOREGROUND_REMOVE);
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (intent != null && ACTION_START.equals(intent.getAction())) {
+            // Restore only monitoring that the user deliberately started.
+            getSharedPreferences(PREFERENCES, MODE_PRIVATE).edit().putBoolean(ENABLED,true).apply();
+        }
+        if (!getSharedPreferences(PREFERENCES, MODE_PRIVATE).getBoolean(ENABLED,false) || !hasUsageAccess()) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
         if (!active) {
             try {
                 startForeground(NOTIFICATION_ID,notification());
@@ -67,7 +81,7 @@ public final class MonitorService extends Service {
                 handler.post(tick);
             } catch (RuntimeException e) { stopSelf(); return START_NOT_STICKY; }
         }
-        return START_NOT_STICKY;
+        return START_STICKY; // Android may restart after a system kill; never after force-stop.
     }
 
     private Notification notification() {
@@ -80,7 +94,7 @@ public final class MonitorService extends Service {
         return new Notification.Builder(this,CHANNEL)
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
                 .setContentTitle("رقيب النت: تسجيل الفترات مفعل")
-                .setContentText("يسجّل استهلاك التطبيقات محليًا كل 30 ثانية")
+                .setContentText("يسجّل بيانات كل 5 ثوانٍ تقريبًا؛ حسب قيود أندرويد")
                 .setContentIntent(openPending)
                 .addAction(new Notification.Action.Builder(null,"إيقاف التسجيل",stopPending).build())
                 .setOngoing(true).setOnlyAlertOnce(true).build();

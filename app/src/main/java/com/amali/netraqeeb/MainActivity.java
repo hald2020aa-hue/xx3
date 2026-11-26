@@ -30,6 +30,7 @@ import android.widget.TextView;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.HashMap;
 import java.util.List;
 import java.util.HashSet;
@@ -46,11 +47,30 @@ import java.util.concurrent.Executors;
 public class MainActivity extends Activity {
     private static final long INTERVAL_MS = BuildConfig.POLL_INTERVAL_MS;
     private static final long GAP_RESETS_RATE_MS = 60_000L;
+    private static final long UI_REFRESH_MS = 1_000L;
+    private static final long HISTORY_REFRESH_MS = 120_000L;
+    private static final long ACTIVE_ROW_GRACE_MS = 600_000L;
+    private static final int MAX_VISIBLE_APPS = 350;
+    private final Runnable pollAction = this::poll;
+    private final Runnable heartbeat = new Runnable() {
+        @Override public void run() {
+            if (!running) return;
+            refreshHeartbeat();
+            handler.postDelayed(this, UI_REFRESH_MS);
+        }
+    };
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Map<Integer, AppLabel> labels = new HashMap<>();
     private TrafficSampler sampler;
-    private TrafficSampler.Sample latest, before;
+    private TrafficSampler.Sample latest, before, weekUsage, monthUsage;
+    private long lastCalendarQueryMs;
+    private final Map<Integer, AppCard> cardCache = new LinkedHashMap<>();
+    private final ActivityVisibility activeTracker = new ActivityVisibility(ACTIVE_ROW_GRACE_MS);
+    private TextView lastReadText;
+    private long lastMeasuredAt;
+    private final Map<Integer, Row> lastRows = new HashMap<>();
+    private TextView emptyStateText;
     private boolean running, busy, activeOnly = true;
     private int selectedNetwork = 0;
     private LinearLayout screen, listBox, permissionBox;
@@ -62,7 +82,8 @@ public class MainActivity extends Activity {
     private HistoryStore.Result periodResult;
     private int selectedWindowMinutes = 0; // 0 = today via Android, otherwise rolling 3..60 min
     private static final int NOTIFICATION_REQUEST = 700;
-    private static final int[] WINDOWS = {3,5,10,15,30,60,0};
+    // -1 = this calendar week; -2 = this calendar month.
+    private static final int[] WINDOWS = {3,5,10,15,30,60,0,-1,-2};
 
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
@@ -79,17 +100,22 @@ public class MainActivity extends Activity {
         updatePermissionCard();
         updateRecordingButton();
         if (latest != null && android.os.SystemClock.elapsedRealtime()-latest.elapsedMs > GAP_RESETS_RATE_MS) before = null;
+        handler.removeCallbacks(heartbeat);
+        handler.post(heartbeat);
         schedule(0);
     }
 
     @Override protected void onPause() {
         running = false;
-        handler.removeCallbacksAndMessages(null);
+        handler.removeCallbacks(pollAction);
+        handler.removeCallbacks(heartbeat);
         super.onPause();
     }
 
     @Override protected void onDestroy() {
         running = false;
+        handler.removeCallbacks(pollAction);
+        handler.removeCallbacks(heartbeat);
         worker.shutdown();
         if (historyStore != null) historyStore.close();
         super.onDestroy();
@@ -102,8 +128,26 @@ public class MainActivity extends Activity {
     }
 
     private void schedule(long delay) {
-        handler.removeCallbacksAndMessages(null);
-        if (running && hasUsageAccess()) handler.postDelayed(this::poll,delay);
+        // Never cancel the one-second UI heartbeat when scheduling an expensive sample.
+        handler.removeCallbacks(pollAction);
+        if (running && hasUsageAccess()) handler.postDelayed(pollAction, delay);
+    }
+
+    private void refreshHeartbeat() {
+        if (lastReadText == null) return;
+        if (latest == null || lastMeasuredAt <= 0) {
+            lastReadText.setText("السرعة لكل تطبيق: بانتظار أول قراءة من أندرويد");
+            return;
+        }
+        long age = Math.max(0L, (android.os.SystemClock.elapsedRealtime() - lastMeasuredAt) / 1000L);
+        lastReadText.setText("تحديث الشاشة كل ثانية • آخر قراءة متاحة منذ " + age + " ث • السرعة تقديرية");
+        // If the sampler stalls, do not keep displaying a stale speed as current.
+        if (age * 1000L > Math.max(15_000L, INTERVAL_MS * 3L)) {
+            for (AppCard card : cardCache.values()) {
+                card.speed.setText("↓ — (قراءة متأخرة)");
+                card.uploadSpeed.setText("↑ — (قراءة متأخرة)");
+            }
+        }
     }
 
     private void poll() {
@@ -117,6 +161,17 @@ public class MainActivity extends Activity {
                 result.warning = "تعذّرت قراءة بيانات الشبكة: " + e.getClass().getSimpleName();
             }
             final TrafficSampler.Sample safe = result;
+            final boolean calendarRefresh = lastCalendarQueryMs == 0 ||
+                    System.currentTimeMillis() - lastCalendarQueryMs >= HISTORY_REFRESH_MS ||
+                    (latest != null && latest.dayStartMs != safe.dayStartMs);
+            TrafficSampler.Sample week = null, month = null;
+            if (calendarRefresh && (safe.wifiSuccess || safe.mobileSuccess)) {
+                long time = safe.epochMs;
+                week = sampler.sampleRange(PeriodBounds.weekStart(time),time);
+                month = sampler.sampleRange(PeriodBounds.monthStart(time),time);
+            }
+            final TrafficSampler.Sample safeWeek = week;
+            final TrafficSampler.Sample safeMonth = month;
             final int queryWindow = selectedWindowMinutes;
             final int queryNetwork = selectedNetwork;
             final boolean queryPeriod = !activeOnly && queryWindow > 0;
@@ -129,8 +184,20 @@ public class MainActivity extends Activity {
             runOnUiThread(() -> {
                 busy = false;
                 if (!running || isFinishing() || isDestroyed()) return;
-                if (latest != null && safe.epochMs >= latest.epochMs) before = latest;
-                latest = safe;
+                if (safe.wifiSuccess || safe.mobileSuccess) {
+                    TrafficSampler.preserveFailedNetworks(safe, latest);
+                    if (latest != null && safe.epochMs >= latest.epochMs) before = latest;
+                    latest = safe;
+                    lastMeasuredAt = android.os.SystemClock.elapsedRealtime();
+                } else if (stateText != null) {
+                    // Keep last valid cards on screen instead of replacing them with zeroes.
+                    stateText.setText("تعذّرت قراءة جديدة؛ البيانات السابقة محفوظة حتى عودة الرصد");
+                }
+                if (safeWeek != null && (safeWeek.wifiSuccess || safeWeek.mobileSuccess))
+                    weekUsage = TrafficSampler.preserveFailedNetworks(safeWeek, weekUsage);
+                if (safeMonth != null && (safeMonth.wifiSuccess || safeMonth.mobileSuccess))
+                    monthUsage = TrafficSampler.preserveFailedNetworks(safeMonth, monthUsage);
+                if (safeWeek != null || safeMonth != null) lastCalendarQueryMs = System.currentTimeMillis();
                 if (queryPeriod && selectedWindowMinutes == queryWindow && selectedNetwork == queryNetwork && !activeOnly)
                     periodResult = safeHistory;
                 render();
@@ -231,7 +298,8 @@ public class MainActivity extends Activity {
         periodChoices.setOrientation(LinearLayout.HORIZONTAL);
         periodScroller.addView(periodChoices);
         for (int minutes : WINDOWS) {
-            String title = minutes == 0 ? "اليوم" : "آخر " + minutes + " د";
+            String title = minutes == 0 ? "اليوم" : minutes == -1 ? "الأسبوع" :
+                    minutes == -2 ? "الشهر" : "آخر " + minutes + " د";
             TextView option = text(title,12,NeonSkin.WHITE,true);
             option.setGravity(Gravity.CENTER);
             option.setPadding(dp(12),dp(10),dp(12),dp(10));
@@ -248,11 +316,13 @@ public class MainActivity extends Activity {
         recordButton.setBackground(NeonSkin.label(this,NeonSkin.CYAN,18));
         recordButton.setOnClickListener(v -> toggleRecording());
         screen.addView(recordButton,vertical(0,5));
-        periodHelp = text("الفترات القصيرة تتطلب تسجيلًا محليًا في الخلفية؛ اليوم من إحصاءات أندرويد.",11,NeonSkin.MUTED,false);
+        periodHelp = text("الفترات القصيرة تتطلب تسجيل الخلفية؛ اليوم والأسبوع والشهر من إحصاءات أندرويد.",11,NeonSkin.MUTED,false);
         screen.addView(periodHelp,vertical(0,7));
 
         hintText = text("التقاط القراءة الأولى. انتظر القراءة الثانية لحساب السرعات.",11,NeonSkin.MUTED,false);
-        screen.addView(hintText,vertical(1,14));
+        screen.addView(hintText,vertical(1,5));
+        lastReadText = text("واجهة متجددة كل ثانية • عدادات التطبيقات حسب بيانات أندرويد",11,NeonSkin.MINT,true);
+        screen.addView(lastReadText,vertical(1,13));
         listBox = new LinearLayout(this);
         listBox.setOrientation(LinearLayout.VERTICAL);
         screen.addView(listBox);
@@ -264,7 +334,7 @@ public class MainActivity extends Activity {
         footer.setBackground(NeonSkin.panel(this,NeonSkin.PURPLE,18));
         footer.setElevation(dp(3));
         footer.addView(icon("info",NeonSkin.PURPLE,28,28));
-        TextView note = text("مهم: الفترات القصيرة تعتمد على تسجيل محلي نشط وقد تكون جزئية أو متأخرة بسبب أندرويد. ↓ بيانات مستقبلة، وليست بالضرورة تنزيل ملف. «إيقاف / تقييد» يفتح إعدادات النظام ولا يحظر التطبيق مباشرة.",11,NeonSkin.WHITE,false);
+        TextView note = text("مهم: تتحدث الشاشة كل ثانية، لكن أندرويد قد يؤخر عدادات كل تطبيق. اليوم والأسبوع والشهر تشمل التنزيل والرفع. تسجيل الخلفية يعمل بإشعار ظاهر وقد يستهلك بطارية. «إيقاف / تقييد» يفتح إعدادات النظام ولا يحظر التطبيق مباشرة.",11,NeonSkin.WHITE,false);
         LinearLayout.LayoutParams noteLp = new LinearLayout.LayoutParams(0,-2,1f);
         noteLp.setMargins(dp(9),0,0,0);
         footer.addView(note,noteLp);
@@ -346,12 +416,14 @@ public class MainActivity extends Activity {
         periodResult = null;
         paintFilters();
         if (!activeOnly && selectedWindowMinutes > 0) reloadHistory();
+        clearCardsForFilter();
         render();
     }
     private void setActive(boolean value) {
         activeOnly = value;
         paintFilters();
         if (!activeOnly && selectedWindowMinutes > 0) reloadHistory();
+        clearCardsForFilter();
         render();
     }
     private void setWindow(int minutes) {
@@ -360,7 +432,18 @@ public class MainActivity extends Activity {
         periodResult = null;
         paintFilters();
         if (minutes > 0) reloadHistory();
+        if (minutes == -1 && weekUsage == null || minutes == -2 && monthUsage == null) schedule(0);
+        clearCardsForFilter();
         render();
+    }
+
+    private void clearCardsForFilter() {
+        // Filtering is an explicit user action; live updates never discard/recreate cards.
+        if (listBox != null) listBox.removeAllViews();
+        cardCache.clear();
+        lastRows.clear();
+        activeTracker.clear();
+        emptyStateText = null;
     }
 
     private void reloadHistory() {
@@ -459,10 +542,19 @@ public class MainActivity extends Activity {
     }
 
     private static final class Row {
-        int uid; long rxToday,txToday, rxPeriod,txPeriod; double rxRate,txRate;
+        int uid;
+        long rxToday, txToday, rxWeek, txWeek, rxMonth, txMonth, rxPeriod, txPeriod;
+        double rxRate, txRate;
+    }
+    private static final class AppCard {
+        LinearLayout root;
+        TextView speed, period, upload, uploadSpeed, day, week, month;
     }
     private String periodName() {
-        return selectedWindowMinutes == 0 ? "اليوم" : "آخر " + selectedWindowMinutes + " دقائق";
+        if (selectedWindowMinutes == 0) return "اليوم";
+        if (selectedWindowMinutes == -1) return "الأسبوع";
+        if (selectedWindowMinutes == -2) return "الشهر";
+        return "آخر " + selectedWindowMinutes + " دقائق";
     }
 
     private void render() {
@@ -473,38 +565,68 @@ public class MainActivity extends Activity {
         if (upCaption != null) upCaption.setText(activeOnly ? "↑ الرفع التقديري" : "↑ رفع " + periodName());
         if (latest == null || !hasUsageAccess()) {
             totalDown.setText("انتظر…");totalUp.setText("انتظر…");
-            listBox.removeAllViews();
-            listBox.addView(emptyPanel(hasUsageAccess() ? "التقاط القراءة الأولى. انتظر تحديث البيانات." : "فعّل الإذن لعرض استهلاك التطبيقات."));
+            if (cardCache.isEmpty()) {
+                listBox.removeAllViews();
+                listBox.addView(emptyPanel(hasUsageAccess() ? "التقاط القراءة الأولى. انتظر تحديث البيانات." : "فعّل الإذن لعرض استهلاك التطبيقات."));
+            }
             return;
         }
         long elapsed = before == null ? 0 : latest.elapsedMs-before.elapsedMs;
         if (elapsed <= 0 || elapsed > GAP_RESETS_RATE_MS || (before != null && latest.dayStartMs != before.dayStartMs)) elapsed = 0;
         boolean window = !activeOnly && selectedWindowMinutes > 0;
+        if (!activeOnly && (selectedWindowMinutes == -1 && weekUsage == null ||
+                selectedWindowMinutes == -2 && monthUsage == null)) {
+            totalDown.setText("انتظر…"); totalUp.setText("انتظر…");
+            showEmpty("جارٍ قراءة استهلاك " + periodName() + " من إحصاءات أندرويد…");
+            return;
+        }
         if (window && periodResult == null) {
             totalDown.setText("انتظر…");totalUp.setText("انتظر…");
             periodHelp.setText("يجري حساب استهلاك " + periodName() + " من السجل المحلي…");
-            listBox.removeAllViews();
-            listBox.addView(emptyPanel("جاري قراءة سجل الاستهلاك المحلي."));
+            if (cardCache.isEmpty()) {
+                listBox.removeAllViews();
+                listBox.addView(emptyPanel("جاري قراءة سجل الاستهلاك المحلي."));
+            }
             return;
         }
         List<Row> rows = new ArrayList<>();
         Set<Integer> ids = new HashSet<>(latest.perUid.keySet());
         if (window) ids.addAll(periodResult.perUid.keySet());
+        if (!activeOnly && selectedWindowMinutes == -1 && weekUsage != null) ids.addAll(weekUsage.perUid.keySet());
+        if (!activeOnly && selectedWindowMinutes == -2 && monthUsage != null) ids.addAll(monthUsage.perUid.keySet());
+        // Keep the active list stable across Android's intermittent zero-rate samples.
+        if (activeOnly) ids.addAll(cardCache.keySet());
+        long nowElapsed = android.os.SystemClock.elapsedRealtime();
         double overallDown = 0, overallUp = 0;
         for (int uid : ids) {
             TrafficSampler.ByteCount now = latest.perUid.get(uid);
             Row row = new Row();row.uid = uid;
             row.rxToday = now == null ? 0 : now.rx(selectedNetwork);
             row.txToday = now == null ? 0 : now.tx(selectedNetwork);
+            if (now == null && lastRows.containsKey(uid)) {
+                Row previousRow = lastRows.get(uid);
+                row.rxToday = previousRow.rxToday;
+                row.txToday = previousRow.txToday;
+            }
             TrafficSampler.ByteCount old = before == null ? null : before.perUid.get(uid);
             if (elapsed > 0 && old != null && now != null) {
                 row.rxRate = RateMath.bytesPerSecond(RateMath.positiveDelta(row.rxToday,old.rx(selectedNetwork)),elapsed);
                 row.txRate = RateMath.bytesPerSecond(RateMath.positiveDelta(row.txToday,old.tx(selectedNetwork)),elapsed);
             }
+            TrafficSampler.ByteCount weekly = weekUsage == null ? null : weekUsage.perUid.get(uid);
+            TrafficSampler.ByteCount monthly = monthUsage == null ? null : monthUsage.perUid.get(uid);
+            row.rxWeek = weekly == null ? (lastRows.containsKey(uid) ? lastRows.get(uid).rxWeek : 0) : weekly.rx(selectedNetwork);
+            row.txWeek = weekly == null ? (lastRows.containsKey(uid) ? lastRows.get(uid).txWeek : 0) : weekly.tx(selectedNetwork);
+            row.rxMonth = monthly == null ? (lastRows.containsKey(uid) ? lastRows.get(uid).rxMonth : 0) : monthly.rx(selectedNetwork);
+            row.txMonth = monthly == null ? (lastRows.containsKey(uid) ? lastRows.get(uid).txMonth : 0) : monthly.tx(selectedNetwork);
             if (window) {
                 HistoryStore.Bytes usage = periodResult.perUid.get(uid);
                 row.rxPeriod = usage == null ? 0 : usage.rx();
                 row.txPeriod = usage == null ? 0 : usage.tx();
+            } else if (selectedWindowMinutes == -1 && !activeOnly) {
+                row.rxPeriod = row.rxWeek; row.txPeriod = row.txWeek;
+            } else if (selectedWindowMinutes == -2 && !activeOnly) {
+                row.rxPeriod = row.rxMonth; row.txPeriod = row.txMonth;
             } else {
                 row.rxPeriod = row.rxToday;
                 row.txPeriod = row.txToday;
@@ -514,7 +636,9 @@ public class MainActivity extends Activity {
             } else {
                 overallDown += row.rxPeriod;overallUp += row.txPeriod;
             }
-            if (activeOnly ? (row.rxToday > 0 || row.txToday > 0) : (row.rxPeriod > 0 || row.txPeriod > 0)) rows.add(row);
+            if (activeOnly) {
+                if (activeTracker.shouldShow(uid, nowElapsed, row.rxRate > 0 || row.txRate > 0)) rows.add(row);
+            } else if (row.rxPeriod > 0 || row.txPeriod > 0) rows.add(row);
         }
         totalDown.setText(activeOnly ? (elapsed == 0 ? "انتظر…" : RateMath.rate(overallDown)) : RateMath.formatBytes(overallDown));
         totalUp.setText(activeOnly ? (elapsed == 0 ? "انتظر…" : RateMath.rate(overallUp)) : RateMath.formatBytes(overallUp));
@@ -533,27 +657,61 @@ public class MainActivity extends Activity {
             periodHelp.setText("تغطية سجل " + periodName() + ": " + pct + "% (" + covered + " من " + totalSec + " ثانية)" + warning +
                     ". الأرقام تقديرية وقد يؤخرها أندرويد. " + result.warning);
         } else {
-            periodHelp.setText(activeOnly ? "لاحتساب آخر 3–60 دقيقة، اختر الفترة وفعّل تسجيل الخلفية." :
-                    "إحصاءات اليوم مقدمة من أندرويد، وقد يتأخر تحديثها.");
+            periodHelp.setText(activeOnly ? "الأرقام تتجدد عند وصول بيانات أندرويد. التطبيقات الخاملة تبقى ظاهرة 10 دقائق لمنع الوميض." :
+                    "إحصاءات " + periodName() + " مقدمة من أندرويد، وقد يتأخر تحديثها. الأسبوع يبدأ حسب تقويم هاتفك.");
         }
         rows.sort((a,b)->{
             if (!activeOnly) return Long.compare(b.rxPeriod + b.txPeriod,a.rxPeriod + a.txPeriod);
             int rate = Double.compare(b.rxRate + b.txRate,a.rxRate + a.txRate);
             return rate == 0 ? Long.compare(b.rxToday + b.txToday,a.rxToday + a.txToday) : rate;
         });
-        listBox.removeAllViews();
+        // Patch the existing views, never remove and recreate app cards each poll.
+        Set<Integer> shown = new HashSet<>();
         int visible = 0;
         for (Row row : rows) {
-            if (activeOnly && row.rxRate == 0 && row.txRate == 0) continue;
-            if (visible >= 100) break;
-            addAppCard(row);
+            if (visible >= MAX_VISIBLE_APPS) break;
+            shown.add(row.uid);
+            AppCard card = cardCache.get(row.uid);
+            if (card == null) {
+                card = createAppCard(row);
+                cardCache.put(row.uid, card);
+                if (cardCache.size() == 1) {
+                    listBox.removeAllViews(); // remove empty-state only
+                    emptyStateText = null;
+                }
+                listBox.addView(card.root, vertical(0,12));
+            }
+            updateAppCard(card,row);
+            lastRows.put(row.uid,row);
             visible++;
         }
-        if (visible == 0) listBox.addView(emptyPanel(activeOnly ?
-                "لا يوجد نشاط ظاهر الآن. جرّب «استهلاك الفترة» أو «اليوم»." :
+        List<Integer> stale = new ArrayList<>();
+        for (Map.Entry<Integer, AppCard> entry : cardCache.entrySet()) {
+            if (!shown.contains(entry.getKey())) {
+                listBox.removeView(entry.getValue().root);
+                stale.add(entry.getKey());
+            }
+        }
+        for (int uid : stale) {
+            cardCache.remove(uid);
+            lastRows.remove(uid);
+        }
+        if (visible == 0 && cardCache.isEmpty()) {
+            showEmpty(activeOnly ?
+                "لا يوجد نشاط مرصود حاليًا. عند وصول قراءة سيظهر التطبيق ويظل ظاهرًا أثناء التوقف القصير." :
                 (window && periodResult.coveredMs == 0 ?
-                "لم يُسجّل استهلاك لهذه الفترة بعد. شغّل تسجيل الخلفية واتركه يعمل لتجميع البيانات." :
-                "لا يوجد استهلاك مسجل في " + periodName() + " لهذا النوع من الاتصال.")));
+                "لم يُسجّل استهلاك لهذه الفترة بعد. شغّل تسجيل الخلفية لتجميع البيانات." :
+                "لا يوجد استهلاك مسجل في " + periodName() + " لهذا النوع من الاتصال."));
+        }
+    }
+
+    private void showEmpty(String message) {
+        if (emptyStateText != null && emptyStateText.getParent() != null) {
+            emptyStateText.setText(message);
+            return;
+        }
+        listBox.removeAllViews();
+        listBox.addView(emptyPanel(message));
     }
 
     private LinearLayout emptyPanel(String message) {
@@ -565,85 +723,120 @@ public class MainActivity extends Activity {
         box.setElevation(dp(5));
         box.addView(icon("gauge",NeonSkin.PURPLE,62,62));
         TextView desc=text(message,15,NeonSkin.WHITE,true);
+        emptyStateText = desc;
         desc.setGravity(Gravity.CENTER);
         box.addView(desc,vertical(13,0));
         box.setMinimumHeight(dp(170));
         return box;
     }
 
-    private void addAppCard(Row row) {
-        AppLabel app=findApp(row.uid);
-        LinearLayout card=new LinearLayout(this);
+    /** Stable UID keyed views. A new system traffic sample changes TEXT only. */
+    private AppCard createAppCard(Row row) {
+        AppLabel app = findApp(row.uid);
+        AppCard holder = new AppCard();
+        LinearLayout card = new LinearLayout(this);
+        holder.root = card;
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(12),dp(12),dp(12),dp(12));
+        card.setPadding(dp(11),dp(12),dp(11),dp(12));
         card.setBackground(NeonSkin.panel(this,NeonSkin.CYAN,21));
-        card.setElevation(dp(5));
-        listBox.addView(card,vertical(0,12));
+        card.setElevation(dp(4));
 
-        LinearLayout top=new LinearLayout(this);
+        LinearLayout top = new LinearLayout(this);
         top.setOrientation(LinearLayout.HORIZONTAL);
         top.setGravity(Gravity.CENTER_VERTICAL);
         card.addView(top);
-        FrameLayout iconFrame=new FrameLayout(this);
+        FrameLayout iconFrame = new FrameLayout(this);
         iconFrame.setBackground(NeonSkin.label(this,NeonSkin.CYAN,13));
-        LinearLayout.LayoutParams iconLp=new LinearLayout.LayoutParams(dp(51),dp(51));
-        iconLp.setMargins(0,0,dp(8),0);
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(48),dp(48));
+        iconLp.setMargins(0,0,dp(7),0);
         top.addView(iconFrame,iconLp);
-        if (app.icon!=null) {
-            ImageView appIcon=new ImageView(this);
+        if (app.icon != null) {
+            ImageView appIcon = new ImageView(this);
             appIcon.setImageDrawable(app.icon);
-            FrameLayout.LayoutParams imgLp=new FrameLayout.LayoutParams(dp(39),dp(39),Gravity.CENTER);
-            iconFrame.addView(appIcon,imgLp);
+            iconFrame.addView(appIcon,new FrameLayout.LayoutParams(dp(36),dp(36),Gravity.CENTER));
         } else {
-            FrameLayout.LayoutParams imgLp=new FrameLayout.LayoutParams(dp(37),dp(37),Gravity.CENTER);
-            iconFrame.addView(icon("chip",NeonSkin.CYAN,37,37),imgLp);
+            iconFrame.addView(icon("chip",NeonSkin.CYAN,34,34),new FrameLayout.LayoutParams(dp(34),dp(34),Gravity.CENTER));
         }
-
-        LinearLayout appInfo=new LinearLayout(this);
+        LinearLayout appInfo = new LinearLayout(this);
         appInfo.setOrientation(LinearLayout.VERTICAL);
         top.addView(appInfo,new LinearLayout.LayoutParams(0,-2,1f));
-        TextView title=text(app.name,15,NeonSkin.WHITE,true);
+        TextView title = text(app.name,15,NeonSkin.WHITE,true);
         title.setSingleLine(true);
         title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         appInfo.addView(title);
-        TextView subtitle=text(app.subtitle,10,NeonSkin.MUTED,false);
+        TextView subtitle = text(app.subtitle,10,NeonSkin.MUTED,false);
         subtitle.setSingleLine(true);
         subtitle.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
         appInfo.addView(subtitle,vertical(2,0));
-        TextView speed = badge("↓ " + RateMath.rate(row.rxRate),NeonSkin.MINT);
-        speed.setMaxLines(1);
-        speed.setAutoSizeTextTypeUniformWithConfiguration(10,13,1,TypedValue.COMPLEX_UNIT_SP);
-        LinearLayout.LayoutParams speedLp=new LinearLayout.LayoutParams(dp(111),-2);
-        speedLp.setMargins(dp(5),0,0,0);
-        top.addView(speed,speedLp);
+        holder.speed = badge("↓ انتظر…",NeonSkin.MINT);
+        holder.speed.setMaxLines(1);
+        holder.speed.setAutoSizeTextTypeUniformWithConfiguration(9,13,1,TypedValue.COMPLEX_UNIT_SP);
+        LinearLayout.LayoutParams speedLp = new LinearLayout.LayoutParams(dp(108),-2);
+        speedLp.setMargins(dp(4),0,0,0);
+        top.addView(holder.speed,speedLp);
 
-        LinearLayout middle=new LinearLayout(this);
+        LinearLayout middle = new LinearLayout(this);
         middle.setGravity(Gravity.CENTER_VERTICAL);
-        card.addView(middle,vertical(12,3));
-        TextView today=badge(periodName() + " ↓ " + RateMath.formatBytes(row.rxPeriod),NeonSkin.MINT);
-        middle.addView(today,new LinearLayout.LayoutParams(0,-2,1f));
-        TextView upload=badge("↑ "+RateMath.formatBytes(row.txPeriod),NeonSkin.PINK);
-        LinearLayout.LayoutParams uplp=new LinearLayout.LayoutParams(-2,-2);
-        uplp.setMargins(dp(9),0,0,0);
-        middle.addView(upload,uplp);
+        card.addView(middle,vertical(9,3));
+        holder.period = badge("",NeonSkin.MINT);
+        holder.period.setMaxLines(1);
+        holder.period.setAutoSizeTextTypeUniformWithConfiguration(9,12,1,TypedValue.COMPLEX_UNIT_SP);
+        middle.addView(holder.period,new LinearLayout.LayoutParams(0,-2,1f));
+        holder.upload = badge("",NeonSkin.PINK);
+        LinearLayout.LayoutParams upLp = new LinearLayout.LayoutParams(-2,-2);
+        upLp.setMargins(dp(6),0,0,0);
+        middle.addView(holder.upload,upLp);
 
-        LinearLayout footer=new LinearLayout(this);
+        // Independent per-app calendar totals. Always visible, even in active-speed mode.
+        LinearLayout calendarTotals = new LinearLayout(this);
+        calendarTotals.setOrientation(LinearLayout.HORIZONTAL);
+        card.addView(calendarTotals,vertical(9,3));
+        holder.day = calendarTotal(calendarTotals,NeonSkin.MINT);
+        holder.week = calendarTotal(calendarTotals,NeonSkin.CYAN);
+        holder.month = calendarTotal(calendarTotals,NeonSkin.PURPLE);
+
+        LinearLayout footer = new LinearLayout(this);
         footer.setGravity(Gravity.CENTER_VERTICAL);
-        card.addView(footer,vertical(6,0));
-        TextView uploadSpeed=badge("سرعة الرفع: "+RateMath.rate(row.txRate),NeonSkin.SOFT_BLUE);
-        uploadSpeed.setTextSize(10);
-        footer.addView(uploadSpeed,new LinearLayout.LayoutParams(0,-2,1f));
-        if (!app.packages.isEmpty() && row.uid!=Process.myUid()) {
+        card.addView(footer,vertical(5,0));
+        holder.uploadSpeed = badge("↑ انتظر…",NeonSkin.SOFT_BLUE);
+        holder.uploadSpeed.setTextSize(10);
+        footer.addView(holder.uploadSpeed,new LinearLayout.LayoutParams(0,-2,1f));
+        if (!app.packages.isEmpty() && row.uid != Process.myUid()) {
             TextView stop=text("⊘  إيقاف / تقييد",12,NeonSkin.PINK,true);
             stop.setGravity(Gravity.CENTER);
-            stop.setPadding(dp(12),dp(9),dp(12),dp(9));
+            stop.setPadding(dp(10),dp(9),dp(10),dp(9));
             stop.setBackground(NeonSkin.label(this,NeonSkin.PINK,14));
             stop.setContentDescription("فتح إعدادات إيقاف أو تقييد " + app.name);
             stop.setOnClickListener(v -> openStopInfo(app));
-            LinearLayout.LayoutParams stopLp=new LinearLayout.LayoutParams(-2,-2);
-            stopLp.setMargins(dp(8),0,0,0);
-            footer.addView(stop,stopLp);
+            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-2,-2);
+            lp.setMargins(dp(7),0,0,0);
+            footer.addView(stop,lp);
         }
+        return holder;
+    }
+
+    private TextView calendarTotal(LinearLayout parent,int accent) {
+        TextView total=badge("…",accent);
+        total.setMinLines(2);
+        total.setMaxLines(2);
+        total.setTextSize(11);
+        total.setAutoSizeTextTypeUniformWithConfiguration(9,11,1,TypedValue.COMPLEX_UNIT_SP);
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,dp(55),1f);
+        lp.setMargins(dp(2),0,dp(2),0);
+        parent.addView(total,lp);
+        return total;
+    }
+
+    private void updateAppCard(AppCard card,Row row) {
+        card.speed.setText("↓ " + RateMath.rate(row.rxRate));
+        card.uploadSpeed.setText("سرعة الرفع: " + RateMath.rate(row.txRate));
+        card.period.setText(periodName() + " ↓ " + RateMath.formatBytes(row.rxPeriod));
+        card.upload.setText("↑ " + RateMath.formatBytes(row.txPeriod));
+        card.day.setText("اليوم\n" + RateMath.formatBytes(row.rxToday + row.txToday));
+        card.week.setText(weekUsage == null ? "الأسبوع\nغير متاح" :
+                "الأسبوع\n" + RateMath.formatBytes(row.rxWeek + row.txWeek));
+        card.month.setText(monthUsage == null ? "الشهر\nغير متاح" :
+                "الشهر\n" + RateMath.formatBytes(row.rxMonth + row.txMonth));
     }
 
     private TextView badge(String value,int color) {

@@ -20,7 +20,11 @@ public final class HistoryStore extends SQLiteOpenHelper {
     private static final long MAX_RECORDING_MS = 26L * 60 * 60 * 1000;
     private static final long MAX_GAP_MS = 100_000L;
 
-    public HistoryStore(Context context) { super(context, DB_NAME, null, VERSION); }
+    public HistoryStore(Context context) {
+        super(context, DB_NAME, null, VERSION);
+        // Allow simultaneous background writes and foreground reading without blocking the UI.
+        setWriteAheadLoggingEnabled(true);
+    }
 
     @Override public void onCreate(SQLiteDatabase db) {
         db.execSQL("CREATE TABLE intervals (_id INTEGER PRIMARY KEY AUTOINCREMENT, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, wifi_ok INTEGER NOT NULL, mobile_ok INTEGER NOT NULL)");
