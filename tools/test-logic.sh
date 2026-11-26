@@ -2,5 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p build/test-classes
-javac -encoding UTF-8 -d build/test-classes app/src/main/java/com/amali/netraqeeb/RateMath.java tools/RateMathSmokeTest.java
+javac -encoding UTF-8 -d build/test-classes app/src/main/java/com/amali/netraqeeb/RateMath.java app/src/main/java/com/amali/netraqeeb/WindowMath.java tools/RateMathSmokeTest.java tools/WindowMathSmokeTest.java
 java -cp build/test-classes RateMathSmokeTest
+
+java -cp build/test-classes WindowMathSmokeTest

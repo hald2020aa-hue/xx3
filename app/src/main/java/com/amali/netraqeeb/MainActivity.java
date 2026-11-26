@@ -1,5 +1,6 @@
 package com.amali.netraqeeb;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.AppOpsManager;
@@ -10,6 +11,7 @@ import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.graphics.drawable.Drawable;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -20,6 +22,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -29,6 +32,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -51,12 +56,20 @@ public class MainActivity extends Activity {
     private LinearLayout screen, listBox, permissionBox;
     private TextView totalDown, totalUp, stateText, hintText;
     private TextView allNetwork, wifiNetwork, mobileNetwork, activeFilter, dayFilter;
+    private TextView downCaption, upCaption, periodHelp, recordButton;
+    private final Map<Integer, TextView> windowButtons = new HashMap<>();
+    private HistoryStore historyStore;
+    private HistoryStore.Result periodResult;
+    private int selectedWindowMinutes = 0; // 0 = today via Android, otherwise rolling 3..60 min
+    private static final int NOTIFICATION_REQUEST = 700;
+    private static final int[] WINDOWS = {3,5,10,15,30,60,0};
 
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
         getWindow().setStatusBarColor(NeonSkin.BACKGROUND);
         getWindow().setNavigationBarColor(NeonSkin.BACKGROUND);
         sampler = new TrafficSampler(this);
+        historyStore = new HistoryStore(this);
         buildUi();
     }
 
@@ -64,6 +77,7 @@ public class MainActivity extends Activity {
         super.onResume();
         running = true;
         updatePermissionCard();
+        updateRecordingButton();
         if (latest != null && android.os.SystemClock.elapsedRealtime()-latest.elapsedMs > GAP_RESETS_RATE_MS) before = null;
         schedule(0);
     }
@@ -77,6 +91,7 @@ public class MainActivity extends Activity {
     @Override protected void onDestroy() {
         running = false;
         worker.shutdown();
+        if (historyStore != null) historyStore.close();
         super.onDestroy();
     }
 
@@ -102,11 +117,22 @@ public class MainActivity extends Activity {
                 result.warning = "تعذّرت قراءة بيانات الشبكة: " + e.getClass().getSimpleName();
             }
             final TrafficSampler.Sample safe = result;
+            final int queryWindow = selectedWindowMinutes;
+            final int queryNetwork = selectedNetwork;
+            final boolean queryPeriod = !activeOnly && queryWindow > 0;
+            HistoryStore.Result history = null;
+            if (queryPeriod) {
+                try { history = historyStore.query(queryWindow, queryNetwork, System.currentTimeMillis()); }
+                catch (RuntimeException e) { history = new HistoryStore.Result(); history.warning = "تعذّرت قراءة سجل الفترات."; }
+            }
+            final HistoryStore.Result safeHistory = history;
             runOnUiThread(() -> {
                 busy = false;
                 if (!running || isFinishing() || isDestroyed()) return;
                 if (latest != null && safe.epochMs >= latest.epochMs) before = latest;
                 latest = safe;
+                if (queryPeriod && selectedWindowMinutes == queryWindow && selectedNetwork == queryNetwork && !activeOnly)
+                    periodResult = safeHistory;
                 render();
                 schedule(INTERVAL_MS);
             });
@@ -193,7 +219,37 @@ public class MainActivity extends Activity {
         tabs.setOrientation(LinearLayout.HORIZONTAL);
         screen.addView(tabs,vertical(0,9));
         activeFilter = filter(tabs,"النشاط الحالي",() -> setActive(true));
-        dayFilter = filter(tabs,"استهلاك اليوم",() -> setActive(false));
+        dayFilter = filter(tabs,"استهلاك الفترة",() -> setActive(false));
+
+        screen.addView(section("اختر فترة الاستهلاك", "calendar",NeonSkin.CYAN),vertical(6,7));
+        HorizontalScrollView periodScroller = new HorizontalScrollView(this);
+        periodScroller.setFillViewport(false);
+        periodScroller.setHorizontalScrollBarEnabled(false);
+        periodScroller.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+        LinearLayout periodChoices = new LinearLayout(this);
+        periodChoices.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+        periodChoices.setOrientation(LinearLayout.HORIZONTAL);
+        periodScroller.addView(periodChoices);
+        for (int minutes : WINDOWS) {
+            String title = minutes == 0 ? "اليوم" : "آخر " + minutes + " د";
+            TextView option = text(title,12,NeonSkin.WHITE,true);
+            option.setGravity(Gravity.CENTER);
+            option.setPadding(dp(12),dp(10),dp(12),dp(10));
+            LinearLayout.LayoutParams optionLp = new LinearLayout.LayoutParams(-2,dp(42));
+            optionLp.setMargins(dp(3),0,dp(3),0);
+            periodChoices.addView(option,optionLp);
+            windowButtons.put(minutes,option);
+            option.setOnClickListener(v -> setWindow(minutes));
+        }
+        screen.addView(periodScroller,vertical(0,9));
+        recordButton = text("بدء تسجيل الفترات في الخلفية",13,NeonSkin.MINT,true);
+        recordButton.setGravity(Gravity.CENTER);
+        recordButton.setPadding(dp(12),dp(12),dp(12),dp(12));
+        recordButton.setBackground(NeonSkin.label(this,NeonSkin.CYAN,18));
+        recordButton.setOnClickListener(v -> toggleRecording());
+        screen.addView(recordButton,vertical(0,5));
+        periodHelp = text("الفترات القصيرة تتطلب تسجيلًا محليًا في الخلفية؛ اليوم من إحصاءات أندرويد.",11,NeonSkin.MUTED,false);
+        screen.addView(periodHelp,vertical(0,7));
 
         hintText = text("التقاط القراءة الأولى. انتظر القراءة الثانية لحساب السرعات.",11,NeonSkin.MUTED,false);
         screen.addView(hintText,vertical(1,14));
@@ -208,7 +264,7 @@ public class MainActivity extends Activity {
         footer.setBackground(NeonSkin.panel(this,NeonSkin.PURPLE,18));
         footer.setElevation(dp(3));
         footer.addView(icon("info",NeonSkin.PURPLE,28,28));
-        TextView note = text("مهم: ↓ تعني بيانات مستقبلة، ولا تعني بالضرورة تنزيل ملف. زر «إيقاف / تقييد» يفتح إعدادات النظام؛ ولا يحظر الإنترنت آليًا. بعض خدمات النظام لا تسمح بتقييدها.",11,NeonSkin.WHITE,false);
+        TextView note = text("مهم: الفترات القصيرة تعتمد على تسجيل محلي نشط وقد تكون جزئية أو متأخرة بسبب أندرويد. ↓ بيانات مستقبلة، وليست بالضرورة تنزيل ملف. «إيقاف / تقييد» يفتح إعدادات النظام ولا يحظر التطبيق مباشرة.",11,NeonSkin.WHITE,false);
         LinearLayout.LayoutParams noteLp = new LinearLayout.LayoutParams(0,-2,1f);
         noteLp.setMargins(dp(9),0,0,0);
         footer.addView(note,noteLp);
@@ -252,6 +308,8 @@ public class MainActivity extends Activity {
         boxLp.setMargins(dp(3),0,dp(3),0);
         parent.addView(panel,boxLp);
         TextView label = text(caption,12,NeonSkin.WHITE,true);
+        if ("cloud-down".equals(glyph)) downCaption = label;
+        else upCaption = label;
         label.setGravity(Gravity.CENTER);
         panel.addView(label,new LinearLayout.LayoutParams(-1,dp(30)));
         LinearLayout content = new LinearLayout(this);
@@ -283,8 +341,84 @@ public class MainActivity extends Activity {
         return t;
     }
 
-    private void setNetwork(int value) { selectedNetwork = value; paintFilters(); render(); }
-    private void setActive(boolean value) { activeOnly = value; paintFilters(); render(); }
+    private void setNetwork(int value) {
+        selectedNetwork = value;
+        periodResult = null;
+        paintFilters();
+        if (!activeOnly && selectedWindowMinutes > 0) reloadHistory();
+        render();
+    }
+    private void setActive(boolean value) {
+        activeOnly = value;
+        paintFilters();
+        if (!activeOnly && selectedWindowMinutes > 0) reloadHistory();
+        render();
+    }
+    private void setWindow(int minutes) {
+        selectedWindowMinutes = minutes;
+        activeOnly = false;
+        periodResult = null;
+        paintFilters();
+        if (minutes > 0) reloadHistory();
+        render();
+    }
+
+    private void reloadHistory() {
+        final int minutes = selectedWindowMinutes, network = selectedNetwork;
+        if (minutes <= 0) return;
+        worker.execute(() -> {
+            HistoryStore.Result result;
+            try { result = historyStore.query(minutes, network, System.currentTimeMillis()); }
+            catch (RuntimeException ex) {
+                result = new HistoryStore.Result();
+                result.warning = "تعذّرت قراءة السجل؛ أعد فتح التطبيق.";
+            }
+            final HistoryStore.Result history = result;
+            runOnUiThread(() -> {
+                if (!isFinishing() && !isDestroyed() && minutes == selectedWindowMinutes && network == selectedNetwork) {
+                    periodResult = history;
+                    render();
+                }
+            });
+        });
+    }
+
+    private void toggleRecording() {
+        if (MonitorService.isActive(this)) {
+            startService(new Intent(this,MonitorService.class).setAction(MonitorService.ACTION_STOP));
+            handler.postDelayed(this::updateRecordingButton,500);
+            return;
+        }
+        if (!hasUsageAccess()) { openUsageAccess(); return; }
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},NOTIFICATION_REQUEST);
+        } else startRecording();
+    }
+
+    @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode,permissions,grantResults);
+        if (requestCode == NOTIFICATION_REQUEST) startRecording(); // notification denial must not prevent FGS
+    }
+
+    private void startRecording() {
+        if (!hasUsageAccess()) return;
+        try {
+            startForegroundService(new Intent(this,MonitorService.class).setAction(MonitorService.ACTION_START));
+            handler.postDelayed(this::updateRecordingButton,800);
+        } catch (RuntimeException e) {
+            new AlertDialog.Builder(this).setTitle("تعذّر تشغيل الرصد")
+                    .setMessage("أندرويد منع بدء خدمة مراقبة الخلفية على هذا الجهاز. " + e.getClass().getSimpleName())
+                    .setPositiveButton("موافق",null).show();
+        }
+    }
+
+    private void updateRecordingButton() {
+        if (recordButton == null) return;
+        boolean active = MonitorService.isActive(this);
+        recordButton.setText(active ? "● تسجيل الفترات يعمل — إيقاف الرصد" : "◯ بدء تسجيل الفترات في الخلفية");
+        recordButton.setTextColor(active ? NeonSkin.MINT : NeonSkin.PINK);
+        recordButton.setBackground(NeonSkin.label(this,active ? NeonSkin.MINT : NeonSkin.PINK,18));
+    }
 
     private void paintFilters() {
         paint(allNetwork,selectedNetwork==0);
@@ -292,6 +426,8 @@ public class MainActivity extends Activity {
         paint(mobileNetwork,selectedNetwork==2);
         paint(activeFilter,activeOnly);
         paint(dayFilter,!activeOnly);
+        for (Map.Entry<Integer,TextView> e : windowButtons.entrySet())
+            paint(e.getValue(), !activeOnly && selectedWindowMinutes == e.getKey());
     }
 
     private void paint(TextView button, boolean chosen) {
@@ -322,59 +458,102 @@ public class MainActivity extends Activity {
         catch (ActivityNotFoundException e) { startActivity(new Intent(Settings.ACTION_SETTINGS)); }
     }
 
-    private static final class Row { int uid; long rxToday,txToday; double rxRate,txRate; }
+    private static final class Row {
+        int uid; long rxToday,txToday, rxPeriod,txPeriod; double rxRate,txRate;
+    }
+    private String periodName() {
+        return selectedWindowMinutes == 0 ? "اليوم" : "آخر " + selectedWindowMinutes + " دقائق";
+    }
 
     private void render() {
         updatePermissionCard();
+        updateRecordingButton();
         if (listBox == null) return;
-        if (latest==null || !hasUsageAccess()) {
+        if (downCaption != null) downCaption.setText(activeOnly ? "↓ التنزيل التقديري" : "↓ تنزيل " + periodName());
+        if (upCaption != null) upCaption.setText(activeOnly ? "↑ الرفع التقديري" : "↑ رفع " + periodName());
+        if (latest == null || !hasUsageAccess()) {
             totalDown.setText("انتظر…");totalUp.setText("انتظر…");
             listBox.removeAllViews();
             listBox.addView(emptyPanel(hasUsageAccess() ? "التقاط القراءة الأولى. انتظر تحديث البيانات." : "فعّل الإذن لعرض استهلاك التطبيقات."));
             return;
         }
         long elapsed = before == null ? 0 : latest.elapsedMs-before.elapsedMs;
-        if (elapsed<=0 || elapsed>GAP_RESETS_RATE_MS || (before!=null && latest.dayStartMs!=before.dayStartMs)) elapsed=0;
-        List<Row> rows=new ArrayList<>();
-        double overallDown=0,overallUp=0;
-        for (Map.Entry<Integer,TrafficSampler.ByteCount> entry:latest.perUid.entrySet()) {
-            int uid=entry.getKey();
-            TrafficSampler.ByteCount now=entry.getValue();
-            Row row=new Row();row.uid=uid;
-            row.rxToday=now.rx(selectedNetwork);row.txToday=now.tx(selectedNetwork);
-            TrafficSampler.ByteCount old=before==null?null:before.perUid.get(uid);
-            if (elapsed>0 && old!=null) {
-                row.rxRate=RateMath.bytesPerSecond(RateMath.positiveDelta(row.rxToday,old.rx(selectedNetwork)),elapsed);
-                row.txRate=RateMath.bytesPerSecond(RateMath.positiveDelta(row.txToday,old.tx(selectedNetwork)),elapsed);
-            }
-            overallDown+=row.rxRate;overallUp+=row.txRate;
-            if (row.rxToday>0 || row.txToday>0) rows.add(row);
+        if (elapsed <= 0 || elapsed > GAP_RESETS_RATE_MS || (before != null && latest.dayStartMs != before.dayStartMs)) elapsed = 0;
+        boolean window = !activeOnly && selectedWindowMinutes > 0;
+        if (window && periodResult == null) {
+            totalDown.setText("انتظر…");totalUp.setText("انتظر…");
+            periodHelp.setText("يجري حساب استهلاك " + periodName() + " من السجل المحلي…");
+            listBox.removeAllViews();
+            listBox.addView(emptyPanel("جاري قراءة سجل الاستهلاك المحلي."));
+            return;
         }
-        totalDown.setText(elapsed==0?"انتظر…":RateMath.rate(overallDown));
-        totalUp.setText(elapsed==0?"انتظر…":RateMath.rate(overallUp));
+        List<Row> rows = new ArrayList<>();
+        Set<Integer> ids = new HashSet<>(latest.perUid.keySet());
+        if (window) ids.addAll(periodResult.perUid.keySet());
+        double overallDown = 0, overallUp = 0;
+        for (int uid : ids) {
+            TrafficSampler.ByteCount now = latest.perUid.get(uid);
+            Row row = new Row();row.uid = uid;
+            row.rxToday = now == null ? 0 : now.rx(selectedNetwork);
+            row.txToday = now == null ? 0 : now.tx(selectedNetwork);
+            TrafficSampler.ByteCount old = before == null ? null : before.perUid.get(uid);
+            if (elapsed > 0 && old != null && now != null) {
+                row.rxRate = RateMath.bytesPerSecond(RateMath.positiveDelta(row.rxToday,old.rx(selectedNetwork)),elapsed);
+                row.txRate = RateMath.bytesPerSecond(RateMath.positiveDelta(row.txToday,old.tx(selectedNetwork)),elapsed);
+            }
+            if (window) {
+                HistoryStore.Bytes usage = periodResult.perUid.get(uid);
+                row.rxPeriod = usage == null ? 0 : usage.rx();
+                row.txPeriod = usage == null ? 0 : usage.tx();
+            } else {
+                row.rxPeriod = row.rxToday;
+                row.txPeriod = row.txToday;
+            }
+            if (activeOnly) {
+                overallDown += row.rxRate;overallUp += row.txRate;
+            } else {
+                overallDown += row.rxPeriod;overallUp += row.txPeriod;
+            }
+            if (activeOnly ? (row.rxToday > 0 || row.txToday > 0) : (row.rxPeriod > 0 || row.txPeriod > 0)) rows.add(row);
+        }
+        totalDown.setText(activeOnly ? (elapsed == 0 ? "انتظر…" : RateMath.rate(overallDown)) : RateMath.formatBytes(overallDown));
+        totalUp.setText(activeOnly ? (elapsed == 0 ? "انتظر…" : RateMath.rate(overallUp)) : RateMath.formatBytes(overallUp));
         stateText.setText(latest.wifiSuccess || latest.mobileSuccess ?
                 "● رصد محلي • تحديث كل " + (INTERVAL_MS/1000) + " ثوانٍ • عدد التطبيقات: " + rows.size() :
                 "● تعذّر الحصول على بيانات الشبكة");
         if (!latest.warning.isEmpty()) stateText.setText(latest.warning);
-        hintText.setText(elapsed==0?
-                "التقاط القراءة الأولى. انتظر القراءة الثانية لحساب السرعات.":
-                "السرعة = فرق الاستهلاك خلال "+Math.round(elapsed/1000d)+" ثوانٍ. أندرويد قد يؤخر تحديث الأرقام.");
+        hintText.setText(elapsed == 0 ? "التقاط القراءة الأولى. انتظر القراءة الثانية لحساب السرعات." :
+                "السرعة = فرق الاستهلاك خلال " + Math.round(elapsed/1000d) + " ثوانٍ. أندرويد قد يؤخر تحديث الأرقام.");
+        if (window) {
+            HistoryStore.Result result = periodResult;
+            long covered = result.coveredMs / 1000L;
+            long totalSec = selectedWindowMinutes * 60L;
+            int pct = (int) (Math.min(covered,totalSec) * 100 / totalSec);
+            String warning = result.partialNetwork ? " • بعض بيانات الشبكة غير متاحة" : "";
+            periodHelp.setText("تغطية سجل " + periodName() + ": " + pct + "% (" + covered + " من " + totalSec + " ثانية)" + warning +
+                    ". الأرقام تقديرية وقد يؤخرها أندرويد. " + result.warning);
+        } else {
+            periodHelp.setText(activeOnly ? "لاحتساب آخر 3–60 دقيقة، اختر الفترة وفعّل تسجيل الخلفية." :
+                    "إحصاءات اليوم مقدمة من أندرويد، وقد يتأخر تحديثها.");
+        }
         rows.sort((a,b)->{
-            if (!activeOnly) return Long.compare(b.rxToday+b.txToday,a.rxToday+a.txToday);
-            int rate=Double.compare(b.rxRate+b.txRate,a.rxRate+a.txRate);
-            return rate==0?Long.compare(b.rxToday+b.txToday,a.rxToday+a.txToday):rate;
+            if (!activeOnly) return Long.compare(b.rxPeriod + b.txPeriod,a.rxPeriod + a.txPeriod);
+            int rate = Double.compare(b.rxRate + b.txRate,a.rxRate + a.txRate);
+            return rate == 0 ? Long.compare(b.rxToday + b.txToday,a.rxToday + a.txToday) : rate;
         });
         listBox.removeAllViews();
-        int visible=0;
-        for (Row row:rows) {
-            if (activeOnly && row.rxRate==0 && row.txRate==0) continue;
-            if (visible>=70) break;
+        int visible = 0;
+        for (Row row : rows) {
+            if (activeOnly && row.rxRate == 0 && row.txRate == 0) continue;
+            if (visible >= 100) break;
             addAppCard(row);
             visible++;
         }
-        if (visible==0) listBox.addView(emptyPanel(activeOnly?
-                "لا يوجد نشاط ظاهر الآن. جرّب «استهلاك اليوم»؛ فقد يتأخر تحديث عدّادات أندرويد.":
-                "لا توجد بيانات استهلاك لهذا النوع من الاتصال حتى الآن."));
+        if (visible == 0) listBox.addView(emptyPanel(activeOnly ?
+                "لا يوجد نشاط ظاهر الآن. جرّب «استهلاك الفترة» أو «اليوم»." :
+                (window && periodResult.coveredMs == 0 ?
+                "لم يُسجّل استهلاك لهذه الفترة بعد. شغّل تسجيل الخلفية واتركه يعمل لتجميع البيانات." :
+                "لا يوجد استهلاك مسجل في " + periodName() + " لهذا النوع من الاتصال.")));
     }
 
     private LinearLayout emptyPanel(String message) {
@@ -441,9 +620,9 @@ public class MainActivity extends Activity {
         LinearLayout middle=new LinearLayout(this);
         middle.setGravity(Gravity.CENTER_VERTICAL);
         card.addView(middle,vertical(12,3));
-        TextView today=badge("اليوم ↓ "+RateMath.formatBytes(row.rxToday),NeonSkin.MINT);
+        TextView today=badge(periodName() + " ↓ " + RateMath.formatBytes(row.rxPeriod),NeonSkin.MINT);
         middle.addView(today,new LinearLayout.LayoutParams(0,-2,1f));
-        TextView upload=badge("↑ "+RateMath.formatBytes(row.txToday),NeonSkin.PINK);
+        TextView upload=badge("↑ "+RateMath.formatBytes(row.txPeriod),NeonSkin.PINK);
         LinearLayout.LayoutParams uplp=new LinearLayout.LayoutParams(-2,-2);
         uplp.setMargins(dp(9),0,0,0);
         middle.addView(upload,uplp);
